@@ -1,0 +1,106 @@
+name: Build APK Mentor
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Pasang dependensi
+        run: npm install --no-audit --no-fund
+
+      - name: Susun aplikasi web (www)
+        run: npm run build:www
+
+      - name: Pasang suara offline neural (Piper Indonesia + onnxruntime)
+        id: neural
+        continue-on-error: true
+        run: |
+          set -e
+          mkdir -p www/neural /tmp/piper
+          curl -L --fail --retry 3 -o /tmp/piper/m.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-id_ID-news_tts-medium.tar.bz2
+          tar -xjf /tmp/piper/m.tar.bz2 -C /tmp/piper
+          pip install --quiet onnx numpy
+          python3 scripts/make-half.py /tmp/piper/vits-piper-id_ID-news_tts-medium/id_ID-news_tts-medium.onnx www/neural/id_ID-news_tts-medium.onnx
+          cp /tmp/piper/vits-piper-id_ID-news_tts-medium/id_ID-news_tts-medium.onnx.json www/neural/
+          cp node_modules/onnxruntime-web/dist/ort.wasm.min.js node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.mjs node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm www/neural/
+          cp www/neural/ort-wasm-simd-threaded.mjs www/neural/ort-wasm-simd-threaded.js
+          ls -la www/neural
+
+      - name: Bersihkan sisa suara offline bila langkah di atas gagal
+        if: failure() || steps.neural.outcome == 'failure'
+        run: rm -rf www/neural
+
+      - name: Buat proyek Android
+        run: |
+          npx cap add android
+          node scripts/patch-android.js
+
+      - name: Buat ikon dan layar pembuka
+        run: npx capacitor-assets generate --android --assetPath assets
+
+      - name: Sinkronkan
+        run: npx cap sync android
+
+      - uses: gradle/actions/setup-gradle@v5
+
+      - name: Bangun APK debug (dengan mesin suara native Google)
+        id: build1
+        continue-on-error: true
+        working-directory: android
+        shell: bash
+        run: |
+          set -o pipefail
+          ./gradlew assembleDebug --no-daemon --stacktrace 2>&1 | tee ../build1.log
+
+      - name: Tampilkan penyebab kegagalan plugin native
+        if: steps.build1.outcome == 'failure'
+        run: |
+          echo "### Penyebab plugin native gagal" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -E "error:|What went wrong|Execution failed|Caused by|symbol:|location:" -A2 build1.log | head -60 | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -E "error:" build1.log | head -10 | while read -r l; do echo "::warning::$l"; done || true
+
+      - name: Cadangan - bangun ulang tanpa plugin native bila langkah di atas gagal
+        if: steps.build1.outcome == 'failure'
+        run: |
+          echo "::warning::Plugin suara native gagal dikompilasi; APK dibangun tanpa plugin (memakai plugin komunitas)."
+          node scripts/patch-android.js --revert-native
+          cd android && ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Unggah APK debug
+        uses: actions/upload-artifact@v5
+        with:
+          name: Mentor-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Lampirkan APK ke rilis GitHub
+        if: github.event_name == 'release'
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk Mentor-${{ github.event.release.tag_name }}.apk
+          gh release upload "${{ github.event.release.tag_name }}" Mentor-${{ github.event.release.tag_name }}.apk --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
